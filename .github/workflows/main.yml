@@ -1,5 +1,5 @@
 
-name: ColorOS GSI - Initial Inspection
+name: ColorOS GSI - Deep Inspection
 
 on:
   workflow_dispatch:
@@ -13,45 +13,133 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Prepare workspace
+      - name: Prepare environment
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/reports"
+          set -eux
+          mkdir -p reports
+          echo "===== DISK SPACE ====="
           df -h
 
-      - name: Download Mystic ColorOS
+          sudo apt-get update
+          sudo apt-get install -y \
+            android-sdk-libsparse-utils \
+            e2fsprogs \
+            erofs-utils \
+            file
+
+      - name: Download ColorOS GSI
         run: |
           URL="https://sourceforge.net/projects/mystic-gsi-updates/files/ColorOS/Coloros-OP5927-15-1747034835004-AB-20251124-MysticGSI.zip/download"
 
-          curl -fL --retry 3 \
-            "$URL" \
-            -o coloros.zip
+          curl -fL --retry 3 "$URL" -o coloros.zip
 
+          echo "===== ARCHIVE ====="
           ls -lh coloros.zip
-
-      - name: Verify archive
-        run: |
-          file coloros.zip
           sha256sum coloros.zip \
-            | tee reports/SHA256.txt
+            | tee reports/archive_sha256.txt
+
+      - name: Extract system image
+        run: |
+          set -e
 
           unzip -t coloros.zip \
-            | tee reports/ARCHIVE_CHECK.txt
+            > reports/archive_test.txt
 
-      - name: Inspect GSI contents
+          unzip -p coloros.zip system.img \
+            > system.img
+
+          rm -f coloros.zip
+
+          echo "===== SYSTEM IMAGE ====="
+          ls -lh system.img
+          du -h system.img \
+            | tee reports/image_size.txt
+
+          file system.img \
+            | tee reports/image_format.txt
+
+      - name: Detect and prepare image
         run: |
-          unzip -Z1 coloros.zip \
-            | tee reports/CONTENTS.txt
+          set -e
 
-          echo "===== IMAGE FILES ====="
+          MAGIC=$(od -An -tx1 -N4 system.img | tr -d ' \n')
 
-          grep -Ei \
-            '(\.img$|\.br$|\.dat$|\.new\.dat$)' \
-            reports/CONTENTS.txt \
-            | tee reports/IMAGE_FILES.txt || true
+          echo "Image magic: $MAGIC" \
+            | tee reports/image_magic.txt
 
-      - name: Save inspection report
+          IMAGE="system.img"
+
+          if [ "$MAGIC" = "3aff26ed" ]; then
+            echo "Android sparse image detected."
+
+            simg2img system.img system.raw.img
+
+            rm system.img
+            IMAGE="system.raw.img"
+
+            echo "Converted to raw image."
+          else
+            echo "Image is not Android sparse."
+          fi
+
+          file "$IMAGE" \
+            | tee reports/prepared_image.txt
+
+          sudo blkid -p "$IMAGE" \
+            | tee reports/filesystem.txt || true
+
+          echo "$IMAGE" > reports/image_path.txt
+
+      - name: Inspect filesystem and build properties
+        run: |
+          set -e
+
+          IMAGE=$(cat reports/image_path.txt)
+
+          mkdir -p /tmp/coloros_mount
+
+          TYPE=$(sudo blkid -p -s TYPE -o value "$IMAGE" || true)
+
+          echo "Detected filesystem: $TYPE" \
+            | tee reports/filesystem_type.txt
+
+          if [ "$TYPE" = "ext4" ]; then
+            sudo mount -o loop,ro,noload \
+              "$IMAGE" /tmp/coloros_mount
+
+          elif [ "$TYPE" = "erofs" ]; then
+            sudo mount -t erofs -o loop,ro \
+              "$IMAGE" /tmp/coloros_mount
+
+          else
+            echo "Unsupported or unidentified filesystem." \
+              | tee reports/MOUNT_STATUS.txt
+            exit 0
+          fi
+
+          echo "Filesystem mounted successfully." \
+            | tee reports/MOUNT_STATUS.txt
+
+          sudo find /tmp/coloros_mount \
+            -name build.prop \
+            -type f \
+            | tee reports/build_prop_locations.txt
+
+          sudo find /tmp/coloros_mount \
+            -name build.prop \
+            -type f \
+            -exec grep -hE \
+            '^(ro\.build\.version\.release|ro\.build\.version\.sdk|ro\.build\.fingerprint|ro\.build\.display\.id|ro\.build\.version\.security_patch|ro\.product\.(brand|manufacturer|model|device|name)|ro\.vndk\.version|ro\.treble\.enabled)=' \
+            {} \; \
+            | sort -u \
+            | tee reports/ANDROID_PROPERTIES.txt
+
+          sudo umount /tmp/coloros_mount
+
+      - name: Upload inspection results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ColorOS-Initial-Inspection
+          name: ColorOS-Deep-Inspection
           path: reports/
-          retention-days: 7
+          retention-days: 14
