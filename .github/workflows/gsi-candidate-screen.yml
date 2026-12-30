@@ -148,6 +148,7 @@ jobs:
           echo "state=$STATE" >> "$GITHUB_OUTPUT"
 
 
+
       - name: Inspect Android build properties
         run: |
           set -e
@@ -160,16 +161,20 @@ jobs:
             \( -name build.prop -o -name prop.default \) \
             -print > report/property-files.txt
 
-          {
-            while IFS= read -r f; do
-              echo "===== $f ====="
-              sudo grep -E \
-                '^(ro\.build\.version\.(release|sdk)|ro\.build\.display\.id|ro\.build\.fingerprint|ro\.product\.(brand|manufacturer|device|model|cpu\.abi|cpu\.abilist))=' \
-                "$f" || true
-            done < report/property-files.txt
-          } > report/build-properties.txt
+          : > report/all-properties.txt
+
+          while IFS= read -r f; do
+            sudo grep -hE '^(ro\.build\.version\.sdk|ro\.build\.version\.release|ro\.build\.fingerprint|ro\.build\.display\.id|ro\.product\.cpu\.abi|ro\.product\.cpu\.abilist|ro\.product\.manufacturer|ro\.product\.brand|ro\.product\.device|ro\.product\.model|ro\.vndk\.version|ro\.treble\.enabled|ro\.build\.ab_update)=' \
+              "$f" >> report/all-properties.txt || true
+          done < report/property-files.txt
+
+          sort -u report/all-properties.txt \
+            -o report/all-properties.txt
 
           sudo umount work/mount
+
+          cat report/all-properties.txt
+      
 
 
       - name: Generate screening verdict
@@ -182,23 +187,44 @@ jobs:
         run: |
           set -e
 
+          PROP=report/all-properties.txt
+
+          getprop_value() {
+            grep -m1 "^$1=" "$PROP" | cut -d= -f2- || true
+          }
+
+          SDK=$(getprop_value ro.build.version.sdk)
+          ANDROID=$(getprop_value ro.build.version.release)
+          ABI=$(getprop_value ro.product.cpu.abi)
+          ABILIST=$(getprop_value ro.product.cpu.abilist)
+          BRAND=$(getprop_value ro.product.brand)
+          MANUFACTURER=$(getprop_value ro.product.manufacturer)
+          DEVICE=$(getprop_value ro.product.device)
+          VNDK=$(getprop_value ro.vndk.version)
+          TREBLE=$(getprop_value ro.treble.enabled)
+          AB=$(getprop_value ro.build.ab_update)
+
           VERDICT="REVIEW"
           REASONS=""
 
           if [ "$USED" -gt "$PARTITION_BYTES" ]; then
             VERDICT="REJECT"
-            REASONS="Used filesystem data exceeds the current system partition."
+            REASONS="Used filesystem data exceeds the A14P system partition."
           elif [ "$CAPACITY" -gt "$PARTITION_BYTES" ]; then
-            VERDICT="REVIEW"
-            REASONS="Filesystem exceeds current partition capacity; shrinking would need separate evaluation."
+            REASONS="Filesystem capacity exceeds the system partition."
+          elif [ "$FS_STATE" != "clean" ]; then
+            REASONS="Filesystem is not clean."
+          elif [ -z "$SDK" ] || [ -z "$ABI" ]; then
+            REASONS="Required Android properties are missing."
+          elif [ "$SDK" -lt "$MIN_SDK" ]; then
+            REASONS="Android SDK is below the requested minimum."
+            VERDICT="REJECT"
+          elif [ "$ABI" != "arm64-v8a" ]; then
+            REASONS="Primary system ABI is not ARM64."
+            VERDICT="REJECT"
           else
-            VERDICT="PASS"
-            REASONS="Filesystem capacity fits the current system partition."
-          fi
-
-          if [ "$FS_STATE" != "clean" ]; then
             VERDICT="REVIEW"
-            REASONS="$REASONS Filesystem is not marked clean."
+            REASONS="Basic architecture, SDK and capacity checks passed. Compatibility still requires review."
           fi
 
           {
@@ -206,30 +232,37 @@ jobs:
             echo
             echo "**Verdict: $VERDICT**"
             echo
-            echo "## Device baseline"
-            echo "- Device: Samsung Galaxy A14 5G (a14xm)"
-            echo "- Architecture target: ARM64"
-            echo "- Android baseline: Android 15"
-            echo "- Treble: enabled on device"
-            echo "- Current system partition: $PARTITION_BYTES bytes"
+            echo "## Android properties"
+            echo "- Android: ${ANDROID:-Unknown}"
+            echo "- SDK: ${SDK:-Unknown}"
+            echo "- Primary ABI: ${ABI:-Unknown}"
+            echo "- ABI list: ${ABILIST:-Unknown}"
+            echo "- Brand: ${BRAND:-Unknown}"
+            echo "- Manufacturer: ${MANUFACTURER:-Unknown}"
+            echo "- Device: ${DEVICE:-Unknown}"
+            echo "- VNDK: ${VNDK:-Unknown}"
+            echo "- Treble: ${TREBLE:-Unknown}"
+            echo "- A/B property: ${AB:-Unknown}"
             echo
-            echo "## Candidate filesystem"
-            echo "- Filesystem state: $FS_STATE"
-            echo "- Filesystem capacity: $CAPACITY bytes"
-            echo "- Used filesystem space: $USED bytes"
-            echo "- Minimum requested SDK: $MIN_SDK"
+            echo "## Filesystem"
+            echo "- State: $FS_STATE"
+            echo "- Capacity: $CAPACITY bytes"
+            echo "- Used: $USED bytes"
+            echo "- Partition capacity: $PARTITION_BYTES bytes"
             echo
             echo "## Assessment"
             echo "$REASONS"
             echo
-            echo "## Important limitations"
-            echo "- Image architecture and Android properties require manual review."
-            echo "- A/B or A-only compatibility is not proven by the filename."
-            echo "- Vendor/VNDK compatibility is not established by this scan."
-            echo "- PASS means capacity screening only, not flash readiness."
+            echo "## Compatibility limitations"
+            echo "- Properties do not prove generic GSI compatibility."
+            echo "- VNDK compatibility must be checked against the device vendor."
+            echo "- A/B properties do not independently establish flash compatibility."
+            echo "- No flash-readiness verdict is issued by this workflow."
           } > report/screening-report.md
 
           cat report/screening-report.md
+          
+      
 
       - name: Upload screening report
         if: always()
