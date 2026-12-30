@@ -1,0 +1,155 @@
+name: GSI Boot-Test Candidate Prep
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_url:
+        description: 'Direct URL to a ZIP containing system.img, or to system.img itself'
+        required: true
+        type: string
+      archive_member:
+        description: 'Optional exact path of system.img inside the ZIP; leave blank for automatic detection'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-candidate:
+    name: Prepare boot-test image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Install image utilities
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            android-sdk-libsparse-utils \
+            curl \
+            file \
+            unzip
+
+      - name: Download candidate
+        env:
+          IMAGE_URL: ${{ inputs.image_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p work output
+          echo '===== Runner storage before download ====='
+          df -h .
+          curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors \
+            --user-agent 'GSI-Boot-Test-Prep/1.0' \
+            "$IMAGE_URL" \
+            --output work/source.download
+          test -s work/source.download
+          echo '===== Downloaded file ====='
+          ls -lh work/source.download
+          file work/source.download
+
+      - name: Extract system image
+        env:
+          ARCHIVE_MEMBER: ${{ inputs.archive_member }}
+        run: |
+          set -euo pipefail
+
+          if unzip -tq work/source.download >/dev/null 2>&1; then
+            echo 'ZIP archive detected.'
+
+            MEMBER="$ARCHIVE_MEMBER"
+            if [ -z "$MEMBER" ]; then
+              MEMBER="$(unzip -Z1 work/source.download | grep -E '(^|/)system\.img$' | head -n 1 || true)"
+            fi
+
+            if [ -z "$MEMBER" ]; then
+              echo 'ERROR: No system.img found in the ZIP.' >&2
+              echo 'Set archive_member to the exact path of the image inside the ZIP.' >&2
+              echo 'This workflow currently expects system.img, not payload.bin or super.img.' >&2
+              exit 1
+            fi
+
+            echo "Extracting archive member: $MEMBER"
+            unzip -p work/source.download "$MEMBER" > work/system.input
+            rm -f work/source.download
+          else
+            echo 'Direct image download detected; treating it as the system image.'
+            mv work/source.download work/system.input
+          fi
+
+          test -s work/system.input
+          echo '===== Extracted image ====='
+          ls -lh work/system.input
+          file work/system.input
+
+      - name: Normalize Android sparse image
+        run: |
+          set -euo pipefail
+          mkdir -p output
+
+          MAGIC="$(od -An -N4 -tx1 work/system.input | tr -d ' \n')"
+          echo "Image header: ${MAGIC:-unreadable}"
+
+          # Android sparse image magic, stored little-endian: 3a ff 26 ed.
+          # Convert sparse -> raw only; do not resize or modify filesystem contents.
+          if [ "$MAGIC" = '3aff26ed' ]; then
+            echo 'Android sparse image detected; converting to raw system.img.'
+            simg2img work/system.input output/system.img
+            rm -f work/system.input
+          else
+            echo 'No Android sparse header detected; preserving the downloaded image as-is.'
+            mv work/system.input output/system.img
+          fi
+
+          test -s output/system.img
+          echo '===== Prepared image ====='
+          ls -lh output/system.img
+          file output/system.img
+          echo '===== Runner storage after preparation ====='
+          df -h .
+
+      - name: Generate minimal handoff information
+        run: |
+          set -euo pipefail
+          IMAGE_BYTES="$(stat -c '%s' output/system.img)"
+          IMAGE_SHA256="$(sha256sum output/system.img | awk '{print $1}')"
+          IMAGE_TYPE="$(file -b output/system.img)"
+
+          {
+            echo 'GSI BOOT-TEST CANDIDATE'
+            echo '======================='
+            echo "Prepared at (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "Image file: system.img"
+            echo "Image size: ${IMAGE_BYTES} bytes"
+            echo "File type: ${IMAGE_TYPE}"
+            echo "SHA-256: ${IMAGE_SHA256}"
+            echo
+            echo 'Preparation performed:'
+            echo '- Downloaded the selected candidate.'
+            echo '- Extracted system.img from ZIP when applicable.'
+            echo '- Converted Android sparse format to raw only when detected.'
+            echo
+            echo 'Not performed:'
+            echo '- No partition-size rejection or resizing.'
+            echo '- No filesystem edits, VINTF scans, or ROM porting patches.'
+            echo '- No device flashing or partition writes.'
+            echo
+            echo 'This artifact is a prepared system image, not a claim of device compatibility.'
+          } > output/boot-test-info.txt
+
+          (cd output && sha256sum system.img > SHA256SUMS)
+          cat output/boot-test-info.txt
+
+      - name: Upload boot-test candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: coloros-boot-test-candidate
+          path: |
+            output/system.img
+            output/boot-test-info.txt
+            output/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
