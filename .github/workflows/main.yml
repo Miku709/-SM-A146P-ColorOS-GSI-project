@@ -58,6 +58,30 @@ jobs:
           file system.img \
             | tee reports/image_format.txt
 
+
+      - name: Inspect EXT4 filesystem usage
+        run: |
+          set -e
+
+          echo "===== EXT4 FILESYSTEM DETAILS ====="
+
+          sudo dumpe2fs -h system.img \
+            2>/dev/null \
+            | tee reports/ext4_details.txt
+
+          echo "===== FILESYSTEM CAPACITY ====="
+
+          sudo tune2fs -l system.img \
+            | grep -E \
+            'Block count:|Free blocks:|Block size:|Filesystem state:' \
+            | tee reports/ext4_usage.txt
+
+          echo "===== IMAGE SIZE ====="
+
+          stat -c '%s bytes' system.img \
+            | tee reports/image_bytes.txt
+      
+      
       - name: Detect and prepare image
         run: |
           set -e
