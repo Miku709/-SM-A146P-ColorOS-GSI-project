@@ -1,0 +1,238 @@
+
+name: GSI Candidate Screening
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_url:
+        description: "Direct URL to a GSI ZIP or IMG"
+        required: true
+        type: string
+      system_partition_bytes:
+        description: "A14P current system partition capacity"
+        required: true
+        default: "5103050752"
+        type: string
+      minimum_android_sdk:
+        description: "Minimum Android SDK to consider"
+        required: true
+        default: "35"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Install inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            e2fsprogs \
+            android-sdk-libsparse-utils \
+            unzip \
+            file \
+            xz-utils \
+            gzip
+
+      - name: Download candidate
+        env:
+          IMAGE_URL: ${{ inputs.image_url }}
+        run: |
+          set -e
+          mkdir -p work report
+
+          curl -L --fail --retry 3 \
+            "$IMAGE_URL" \
+            -o work/candidate.download
+
+          echo "Downloaded bytes:"
+          stat -c '%s' work/candidate.download
+
+      - name: Extract system image
+        run: |
+          set -e
+          INPUT="work/candidate.download"
+
+          if file "$INPUT" | grep -qi 'Zip archive'; then
+            unzip -Z1 "$INPUT" > report/archive-list.txt
+
+            IMAGE_PATH=$(grep -E '(^|/)system\.img$' \
+              report/archive-list.txt | head -n 1)
+
+            if [ -z "$IMAGE_PATH" ]; then
+              IMAGE_PATH=$(grep -E '\.img$' \
+                report/archive-list.txt | head -n 1)
+            fi
+
+            if [ -z "$IMAGE_PATH" ]; then
+              echo "No IMG found in archive."
+              exit 1
+            fi
+
+            unzip -p "$INPUT" "$IMAGE_PATH" \
+              > work/system.img
+          elif file "$INPUT" | grep -qi 'gzip compressed'; then
+            gzip -dc "$INPUT" > work/system.img
+          elif file "$INPUT" | grep -qi 'XZ compressed'; then
+            xz -dc "$INPUT" > work/system.img
+          else
+            cp "$INPUT" work/system.img
+          fi
+
+          test -s work/system.img
+
+          echo "Extracted image:"
+          file work/system.img
+          stat -c '%s bytes' work/system.img
+
+      - name: Convert Android sparse image
+        run: |
+          set -e
+
+          MAGIC=$(od -An -tx4 -N4 work/system.img | tr -d ' ')
+
+          if [ "$MAGIC" = "ed26ff3a" ]; then
+            echo "Sparse Android image detected."
+            simg2img work/system.img work/system.raw.img
+            mv work/system.raw.img work/system.img
+          else
+            echo "Not an Android sparse image."
+          fi
+
+      - name: Inspect EXT4 filesystem
+        id: ext4
+        run: |
+          set -e
+
+          dumpe2fs -h work/system.img \
+            > report/ext4-header.txt 2>&1
+
+          BLOCKS=$(awk -F: '/^Block count:/ {
+            gsub(/ /,"",$2); print $2
+          }' report/ext4-header.txt)
+
+          FREE=$(awk -F: '/^Free blocks:/ {
+            gsub(/ /,"",$2); print $2
+          }' report/ext4-header.txt)
+
+          BLOCK_SIZE=$(awk -F: '/^Block size:/ {
+            gsub(/ /,"",$2); print $2
+          }' report/ext4-header.txt)
+
+          STATE=$(awk -F: '/^Filesystem state:/ {
+            sub(/^[ \t]+/,"",$2); print $2
+          }' report/ext4-header.txt)
+
+          test -n "$BLOCKS"
+          test -n "$FREE"
+          test -n "$BLOCK_SIZE"
+
+          CAPACITY=$((BLOCKS * BLOCK_SIZE))
+          USED=$(((BLOCKS - FREE) * BLOCK_SIZE))
+
+          {
+            echo "Filesystem state: $STATE"
+            echo "Filesystem capacity: $CAPACITY"
+            echo "Used filesystem space: $USED"
+            echo "Free filesystem space: $((FREE * BLOCK_SIZE))"
+            echo "Block size: $BLOCK_SIZE"
+          } | tee report/filesystem-summary.txt
+
+          echo "capacity=$CAPACITY" >> "$GITHUB_OUTPUT"
+          echo "used=$USED" >> "$GITHUB_OUTPUT"
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect Android build properties
+        run: |
+          set -e
+          mkdir -p work/mount
+
+          sudo mount -o loop,ro,noload \
+            work/system.img work/mount
+
+          find work/mount -type f \
+            \( -name build.prop -o -name prop.default \) \
+            -print > report/property-files.txt
+
+          {
+            for f in $(cat report/property-files.txt); do
+              echo "===== $f ====="
+              grep -E \
+                '^(ro\.build\.version\.(release|sdk)|ro\.build\.display\.id|ro\.build\.fingerprint|ro\.product\.(brand|manufacturer|device|model|cpu\.abi|cpu\.abilist))=' \
+                "$f" || true
+            done
+          } > report/build-properties.txt
+
+          sudo umount work/mount
+
+      - name: Generate screening verdict
+        env:
+          PARTITION_BYTES: ${{ inputs.system_partition_bytes }}
+          MIN_SDK: ${{ inputs.minimum_android_sdk }}
+          CAPACITY: ${{ steps.ext4.outputs.capacity }}
+          USED: ${{ steps.ext4.outputs.used }}
+          FS_STATE: ${{ steps.ext4.outputs.state }}
+        run: |
+          set -e
+
+          VERDICT="REVIEW"
+          REASONS=""
+
+          if [ "$USED" -gt "$PARTITION_BYTES" ]; then
+            VERDICT="REJECT"
+            REASONS="Used filesystem data exceeds the current system partition."
+          elif [ "$CAPACITY" -gt "$PARTITION_BYTES" ]; then
+            VERDICT="REVIEW"
+            REASONS="Filesystem exceeds current partition capacity; shrinking would need separate evaluation."
+          else
+            VERDICT="PASS"
+            REASONS="Filesystem capacity fits the current system partition."
+          fi
+
+          if [ "$FS_STATE" != "clean" ]; then
+            VERDICT="REVIEW"
+            REASONS="$REASONS Filesystem is not marked clean."
+          fi
+
+          {
+            echo "# GSI Candidate Screening"
+            echo
+            echo "**Verdict: $VERDICT**"
+            echo
+            echo "## Device baseline"
+            echo "- Device: Samsung Galaxy A14 5G (a14xm)"
+            echo "- Architecture target: ARM64"
+            echo "- Android baseline: Android 15"
+            echo "- Treble: enabled on device"
+            echo "- Current system partition: $PARTITION_BYTES bytes"
+            echo
+            echo "## Candidate filesystem"
+            echo "- Filesystem state: $FS_STATE"
+            echo "- Filesystem capacity: $CAPACITY bytes"
+            echo "- Used filesystem space: $USED bytes"
+            echo "- Minimum requested SDK: $MIN_SDK"
+            echo
+            echo "## Assessment"
+            echo "$REASONS"
+            echo
+            echo "## Important limitations"
+            echo "- Image architecture and Android properties require manual review."
+            echo "- A/B or A-only compatibility is not proven by the filename."
+            echo "- Vendor/VNDK compatibility is not established by this scan."
+            echo "- PASS means capacity screening only, not flash readiness."
+          } > report/screening-report.md
+
+          cat report/screening-report.md
+
+      - name: Upload screening report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSI-Candidate-Screening
+          path: report/
+          if-no-files-found: warn
