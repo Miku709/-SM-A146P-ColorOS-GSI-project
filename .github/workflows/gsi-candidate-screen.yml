@@ -147,6 +147,7 @@ jobs:
           echo "used=$USED" >> "$GITHUB_OUTPUT"
           echo "state=$STATE" >> "$GITHUB_OUTPUT"
 
+
       - name: Inspect Android build properties
         run: |
           set -e
@@ -155,20 +156,21 @@ jobs:
           sudo mount -o loop,ro,noload \
             work/system.img work/mount
 
-          find work/mount -type f \
+          sudo find work/mount -type f \
             \( -name build.prop -o -name prop.default \) \
             -print > report/property-files.txt
 
           {
-            for f in $(cat report/property-files.txt); do
+            while IFS= read -r f; do
               echo "===== $f ====="
-              grep -E \
+              sudo grep -E \
                 '^(ro\.build\.version\.(release|sdk)|ro\.build\.display\.id|ro\.build\.fingerprint|ro\.product\.(brand|manufacturer|device|model|cpu\.abi|cpu\.abilist))=' \
                 "$f" || true
-            done
+            done < report/property-files.txt
           } > report/build-properties.txt
 
           sudo umount work/mount
+
 
       - name: Generate screening verdict
         env:
