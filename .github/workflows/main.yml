@@ -1,0 +1,57 @@
+
+name: ColorOS GSI - Initial Inspection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Prepare workspace
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/reports"
+          df -h
+
+      - name: Download Mystic ColorOS
+        run: |
+          URL="https://sourceforge.net/projects/mystic-gsi-updates/files/ColorOS/Coloros-OP5927-15-1747034835004-AB-20251124-MysticGSI.zip/download"
+
+          curl -fL --retry 3 \
+            "$URL" \
+            -o coloros.zip
+
+          ls -lh coloros.zip
+
+      - name: Verify archive
+        run: |
+          file coloros.zip
+          sha256sum coloros.zip \
+            | tee reports/SHA256.txt
+
+          unzip -t coloros.zip \
+            | tee reports/ARCHIVE_CHECK.txt
+
+      - name: Inspect GSI contents
+        run: |
+          unzip -Z1 coloros.zip \
+            | tee reports/CONTENTS.txt
+
+          echo "===== IMAGE FILES ====="
+
+          grep -Ei \
+            '(\.img$|\.br$|\.dat$|\.new\.dat$)' \
+            reports/CONTENTS.txt \
+            | tee reports/IMAGE_FILES.txt || true
+
+      - name: Save inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ColorOS-Initial-Inspection
+          path: reports/
+          retention-days: 7
